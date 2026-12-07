@@ -3,8 +3,9 @@ from __future__ import annotations
 import csv
 import hashlib
 import logging
+import time
 import zlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -46,6 +47,13 @@ FINGERPRINT_KEY_COLS: List[str] = [
 FINGERPRINT_TEXT_COLS: List[str] = [
     "Observaciones OT", "Observaciones Tareas", "Diagnóstico Técnico", "Datos Técnicos", "Historial Estados",
 ]
+TERMINAL_STATES: Tuple[str, ...] = ("Finalizada", "Cancelada", "Regestión", "Anulada")
+TRANSIENT_MYSQL_ERRNOS = {1205, 1213}
+
+
+def local_now(tz_offset_hours: int = -5) -> datetime:
+    """Return naive wall-clock datetime in the configured operational timezone (default UTC-5)."""
+    return (datetime.now(timezone.utc) + timedelta(hours=int(tz_offset_hours))).replace(tzinfo=None)
 
 
 def _quote_tsql_ident(name: str) -> str:
@@ -118,7 +126,12 @@ def _rows_from_cursor(cursor: Any) -> List[Dict[str, Any]]:
     return rows
 
 
-def fetch_source_rows(conn: Any, columns: Sequence[Dict[str, Any]], lookback_days: int = 1) -> List[Dict[str, Any]]:
+def fetch_source_rows(
+    conn: Any,
+    columns: Sequence[Dict[str, Any]],
+    lookback_days: int = 1,
+    tz_offset_hours: int = -5,
+) -> List[Dict[str, Any]]:
     days = int(lookback_days)
     if days < 0:
         raise ValueError(f"lookback_days must be >= 0, got {days}")
@@ -127,8 +140,11 @@ def fetch_source_rows(conn: Any, columns: Sequence[Dict[str, Any]], lookback_day
     with conn.cursor() as cursor:
         if date_column:
             quoted_col = _quote_tsql_ident(date_column)
-            query = f"{WORK_ORDERS_BASE_QUERY} WHERE t.{quoted_col} >= DATEADD(day, -?, CAST(GETDATE() AS date))"
-            cursor.execute(query, (days,))
+            query = (
+                f"{WORK_ORDERS_BASE_QUERY} "
+                f"WHERE t.{quoted_col} >= DATEADD(day, -?, CAST(DATEADD(hour, ?, SYSUTCDATETIME()) AS date))"
+            )
+            cursor.execute(query, (days, int(tz_offset_hours)))
         else:
             cursor.execute(WORK_ORDERS_BASE_QUERY)
         return _rows_from_cursor(cursor)
@@ -424,6 +440,42 @@ def detect_state_column(columns: Sequence[Dict[str, Any]]) -> Optional[str]:
     return None
 
 
+def _order_id_sort_key(row_tuple: Tuple[Any, ...]) -> Tuple[int, int, str]:
+    raw_id = row_tuple[0] if row_tuple else None
+    if raw_id is None:
+        return (2, 0, "")
+    try:
+        return (0, int(raw_id), "")
+    except (TypeError, ValueError):
+        return (1, 0, str(raw_id))
+
+
+def _execute_batch_with_retry(
+    cursor: Any,
+    sql: str,
+    batch_slice: Sequence[Tuple[Any, ...]],
+    max_attempts: int = 3,
+    base_delay: float = 0.5,
+) -> None:
+    for attempt in range(max_attempts):
+        try:
+            cursor.executemany(sql, batch_slice)
+            return
+        except Exception as exc:
+            errno = getattr(exc, "errno", None)
+            if errno not in TRANSIENT_MYSQL_ERRNOS or attempt >= max_attempts - 1:
+                raise
+            delay = base_delay * (2 ** attempt)
+            logger.warning(
+                "Transient MySQL lock error (errno=%s) on batch upsert; retrying in %.1fs (%s/%s)...",
+                errno,
+                delay,
+                attempt + 1,
+                max_attempts,
+            )
+            time.sleep(delay)
+
+
 def upsert_rows_batch(
     mysql_conn: Any,
     table_name: str,
@@ -449,6 +501,7 @@ def upsert_rows_batch(
     target_names = [t for _, t in final_mappings]
 
     batch_data = [tuple(row.get(s) for s, _ in final_mappings) for row in rows_to_upsert]
+    batch_data.sort(key=_order_id_sort_key)
 
     placeholders = ", ".join(["%s"] * len(target_names))
     update_clause = ", ".join(
@@ -468,7 +521,21 @@ def upsert_rows_batch(
     with mysql_conn.cursor() as cursor:
         chunk_size = 500
         for i in range(0, len(batch_data), chunk_size):
-            cursor.executemany(insert_sql, batch_data[i : i + chunk_size])
+            _execute_batch_with_retry(cursor, insert_sql, batch_data[i : i + chunk_size])
+
+
+def _effective_row_for_fingerprint(
+    source_row: Dict[str, Any],
+    existing_raw: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Align source row with MySQL COALESCE semantics for Georeferencia_tecnico."""
+    if not existing_raw:
+        return source_row
+    if source_row.get("Georeferencia_tecnico") is None and existing_raw.get("Georeferencia_tecnico") is not None:
+        merged = dict(source_row)
+        merged["Georeferencia_tecnico"] = existing_raw.get("Georeferencia_tecnico")
+        return merged
+    return source_row
 
 
 def _diff_and_upsert(
@@ -495,7 +562,8 @@ def _diff_and_upsert(
             rows_to_upsert.append(row)
             inserted += 1
         else:
-            source_fp = compute_row_fingerprint(row)
+            effective_source = _effective_row_for_fingerprint(row, existing_info.get("raw"))
+            source_fp = compute_row_fingerprint(effective_source)
             if existing_info.get("fingerprint") != source_fp:
                 rows_to_upsert.append(row)
                 updated += 1
@@ -524,9 +592,14 @@ def sync_once(lookback_days: Optional[int] = None, settings: Optional[Settings] 
         mysql_conn = get_mysql_connection(cfg, autocommit=True)
         ensure_control_table(mysql_conn)
 
-        logger.info("Starting sync (lookback window: %s day(s))", days)
+        logger.info("Starting sync (lookback window: %s day(s), tz_offset: %sh)", days, cfg.sync_tz_offset_hours)
         columns = get_source_columns(azure_conn)
-        rows = fetch_source_rows(azure_conn, columns, lookback_days=days)
+        rows = fetch_source_rows(
+            azure_conn,
+            columns,
+            lookback_days=days,
+            tz_offset_hours=cfg.sync_tz_offset_hours,
+        )
         rows_processed = len(rows)
         table_name = ensure_mysql_table(mysql_conn, columns, cfg.mysql_table)
         target_columns = get_target_columns(mysql_conn, table_name, cfg.mysql_database)
@@ -559,7 +632,12 @@ def sync_once(lookback_days: Optional[int] = None, settings: Optional[Settings] 
             azure_conn.close()
 
 
-def build_date_chunks(start_date: str, end_date: Optional[str] = None, chunk_days: int = 7) -> List[Tuple[str, Optional[str]]]:
+def build_date_chunks(
+    start_date: str,
+    end_date: Optional[str] = None,
+    chunk_days: int = 7,
+    tz_offset_hours: int = -5,
+) -> List[Tuple[str, Optional[str]]]:
     """Split a date range into bounded [start, end) chunks to avoid OOM on large backfills."""
     if chunk_days < 1:
         raise ValueError(f"chunk_days must be >= 1, got {chunk_days}")
@@ -569,7 +647,7 @@ def build_date_chunks(start_date: str, end_date: Optional[str] = None, chunk_day
         if end_dt <= start_dt:
             raise ValueError(f"end_date ({end_date}) must be after start_date ({start_date})")
     else:
-        end_dt = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        end_dt = local_now(tz_offset_hours).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
 
     if (end_dt - start_dt).days <= chunk_days:
         return [(start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d") if end_date else None)]
@@ -593,7 +671,12 @@ def run_backfill(
     cfg = settings or get_settings()
     normalized_start = validate_iso_date(start_date)
     normalized_end = validate_iso_date(end_date) if end_date else None
-    chunks = build_date_chunks(normalized_start, normalized_end, chunk_days=chunk_days)
+    chunks = build_date_chunks(
+        normalized_start,
+        normalized_end,
+        chunk_days=chunk_days,
+        tz_offset_hours=cfg.sync_tz_offset_hours,
+    )
     range_label = f"{normalized_start}..{normalized_end}" if normalized_end else f"from {normalized_start}"
 
     started_at = datetime.now()
@@ -645,6 +728,151 @@ def run_backfill(
                 )
             except Exception as log_exc:
                 logger.exception("Could not record backfill run: %s", log_exc)
+            mysql_conn.close()
+        if azure_conn is not None:
+            azure_conn.close()
+
+
+def load_open_order_ids(
+    mysql_conn: Any,
+    table_name: str,
+    start_date: str,
+    before_date: Optional[str] = None,
+    target_columns: Optional[Sequence[str]] = None,
+) -> List[Any]:
+    """Fetch OrdenId values in MySQL that remain in a non-terminal state within [start_date, before_date)."""
+    normalized_start = validate_iso_date(start_date)
+    normalized_before = validate_iso_date(before_date) if before_date else None
+
+    candidate_date_cols = ("F.Visita", "FechaUltiEsta", "F.Soli")
+    resolved_date_cols: List[str] = []
+    if target_columns:
+        for candidate in candidate_date_cols:
+            matched = resolve_target_column(target_columns, candidate)
+            if matched and matched not in resolved_date_cols:
+                resolved_date_cols.append(matched)
+    else:
+        resolved_date_cols = list(candidate_date_cols)
+
+    terminal_placeholders = ", ".join(["%s"] * len(TERMINAL_STATES))
+    where_clauses = [f"({quote_ident('Estado')} IS NULL OR {quote_ident('Estado')} NOT IN ({terminal_placeholders}))"]
+    params: List[Any] = list(TERMINAL_STATES)
+
+    if resolved_date_cols:
+        if len(resolved_date_cols) == 1:
+            date_expr = quote_ident(resolved_date_cols[0])
+        else:
+            date_expr = f"COALESCE({', '.join(quote_ident(c) for c in resolved_date_cols)})"
+        where_clauses.append(f"{date_expr} >= %s")
+        params.append(normalized_start)
+        if normalized_before:
+            where_clauses.append(f"{date_expr} < %s")
+            params.append(normalized_before)
+
+    sql = (
+        f"SELECT {quote_ident('OrdenId')} FROM {quote_ident(table_name)} "
+        f"WHERE {' AND '.join(where_clauses)} ORDER BY {quote_ident('OrdenId')} ASC"
+    )
+    with mysql_conn.cursor() as cursor:
+        cursor.execute(sql, tuple(params))
+        return [row[0] for row in cursor.fetchall() if row and row[0] is not None]
+
+
+def fetch_rows_by_ids(conn: Any, order_ids: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Fetch source work orders directly by primary key OrdenId."""
+    clean_ids = [oid for oid in order_ids if oid is not None]
+    if not clean_ids:
+        return []
+    placeholders = ", ".join(["?"] * len(clean_ids))
+    query = f"{WORK_ORDERS_BASE_QUERY} WHERE t.[OrdenId] IN ({placeholders})"
+    with conn.cursor() as cursor:
+        cursor.execute(query, tuple(clean_ids))
+        return _rows_from_cursor(cursor)
+
+
+def reconcile_open_orders(
+    start_date: Optional[str] = None,
+    lookback_days: Optional[int] = None,
+    chunk_size: int = 250,
+    settings: Optional[Settings] = None,
+) -> None:
+    """Re-query Azure SQL by OrdenId for any MySQL orders still in non-terminal states."""
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    cfg = settings or get_settings()
+    now_local = local_now(cfg.sync_tz_offset_hours)
+    if start_date:
+        effective_start = validate_iso_date(start_date)
+    else:
+        days = cfg.reconcile_lookback_days if lookback_days is None else int(lookback_days)
+        effective_start = (now_local - timedelta(days=days)).strftime("%Y-%m-%d")
+    before_date = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    started_at = datetime.now()
+    azure_conn = None
+    mysql_conn = None
+    status = "success"
+    message = f"Open-orders reconciliation completed (from {effective_start})"
+    error: Optional[str] = None
+    rows_processed = inserted = updated = skipped = 0
+
+    try:
+        azure_conn = get_azure_connection(cfg)
+        mysql_conn = get_mysql_connection(cfg, autocommit=True)
+        ensure_control_table(mysql_conn)
+
+        columns = get_source_columns(azure_conn)
+        table_name = ensure_mysql_table(mysql_conn, columns, cfg.mysql_table)
+        target_columns = get_target_columns(mysql_conn, table_name, cfg.mysql_database)
+
+        open_ids = load_open_order_ids(
+            mysql_conn,
+            table_name,
+            start_date=effective_start,
+            before_date=before_date,
+            target_columns=target_columns,
+        )
+        message = f"Open-orders reconciliation completed (from {effective_start}, open_ids={len(open_ids)})"
+        logger.info(
+            "=== STARTING OPEN-ORDERS RECONCILIATION (%s .. %s, %s open order(s)) ===",
+            effective_start,
+            before_date,
+            len(open_ids),
+        )
+
+        total_chunks = (len(open_ids) + chunk_size - 1) // chunk_size if open_ids else 0
+        for idx, offset in enumerate(range(0, len(open_ids), chunk_size), 1):
+            id_chunk = open_ids[offset : offset + chunk_size]
+            rows = fetch_rows_by_ids(azure_conn, id_chunk)
+            rows_processed += len(rows)
+            if rows:
+                c_ins, c_upd, c_skip = _diff_and_upsert(mysql_conn, table_name, columns, rows, target_columns)
+                inserted += c_ins
+                updated += c_upd
+                skipped += c_skip
+                if c_upd or c_ins:
+                    logger.info(
+                        "Reconcile chunk %s/%s: checked=%s, updated=%s, skipped=%s",
+                        idx, total_chunks, len(rows), c_upd, c_skip,
+                    )
+
+        log_run_summary(rows_processed, inserted, updated, skipped)
+    except Exception as exc:
+        status = "error"
+        error = str(exc)
+        logger.exception("Open-orders reconciliation failed: %s", exc)
+        raise
+    finally:
+        finished_at = datetime.now()
+        if mysql_conn is not None:
+            try:
+                record_run(
+                    mysql_conn, started_at, finished_at, status,
+                    rows_processed, inserted, updated, skipped, message, error,
+                )
+            except Exception as log_exc:
+                logger.exception("Could not record reconciliation run: %s", log_exc)
             mysql_conn.close()
         if azure_conn is not None:
             azure_conn.close()

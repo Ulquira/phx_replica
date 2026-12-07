@@ -39,6 +39,9 @@ class Settings(BaseModel):
 
     # Sync parameters
     sync_lookback_days: int = Field(default=1, ge=0, le=365)
+    sync_tz_offset_hours: int = Field(default=-5, ge=-12, le=14)
+    reconcile_startup_start_date: str = "2026-08-01"
+    reconcile_lookback_days: int = Field(default=14, ge=1, le=365)
 
     # Gemini photo enhancement
     gemini_api_key: Optional[str] = None
@@ -73,6 +76,9 @@ class Settings(BaseModel):
             mysql_ssl_disabled=_parse_bool(os.getenv("MYSQL_SSL_DISABLED"), default=False),
             mysql_conn_timeout=int(os.getenv("MYSQL_CONN_TIMEOUT", "15")),
             sync_lookback_days=int(os.getenv("SYNC_LOOKBACK_DAYS", "1")),
+            sync_tz_offset_hours=int(os.getenv("SYNC_TZ_OFFSET_HOURS", "-5")),
+            reconcile_startup_start_date=os.getenv("RECONCILE_STARTUP_START_DATE", "2026-08-01"),
+            reconcile_lookback_days=int(os.getenv("RECONCILE_LOOKBACK_DAYS", "14")),
             gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
             gemini_image_model=os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image"),
             photo_batch_size=int(os.getenv("PHOTO_BATCH_SIZE", "50")),

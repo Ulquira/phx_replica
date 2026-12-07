@@ -17,6 +17,9 @@ else
   python -u backfill_sync.py || echo "Advertencia: Fallo en backfill, pero continuando..."
 fi
 
+echo "==== INICIANDO RECONCILIACION DE ORDENES ABIERTAS ===="
+python -u reconcile_open_orders.py --startup || echo "Advertencia: Fallo en reconciliación inicial, pero continuando..."
+
 echo "==== INICIANDO MEJORA DE FOTOS CON IA (GEMINI) ===="
 python -u enhance_photos_batch.py || echo "Advertencia: Fallo en mejora de fotos con IA, pero continuando..."
 
@@ -28,11 +31,12 @@ while true; do
   echo "==== SYNC END: $(date -u +'%Y-%m-%dT%H:%M:%SZ') ===="
 
   CYCLE_COUNT=$((CYCLE_COUNT + 1))
-  # Cada 30 ciclos (~30 min), refrescar catálogo de cuadrillas, barrido profundo de 48h y fotos IA
+  # Cada 30 ciclos (~30 min), refrescar catálogo de cuadrillas, barrido profundo de 72h, reconciliación de abiertas y fotos IA
   if [ "$CYCLE_COUNT" -ge 30 ]; then
-    echo "==== CICLO PROGRAMADO: REFRESCANDO CATALOGO, BARRIDO PROFUNDO (48H) Y FOTOS PENDIENTES ===="
+    echo "==== CICLO PROGRAMADO: REFRESCANDO CATALOGO, BARRIDO PROFUNDO (72H), RECONCILIACION Y FOTOS ===="
     python -u sync_catalogs.py || echo "Advertencia: Fallo en sincronización periódica de catálogos..."
-    python -u app.py 2 || echo "Advertencia: Fallo en barrido profundo de 48h..."
+    python -u app.py 3 || echo "Advertencia: Fallo en barrido profundo de 72h..."
+    python -u reconcile_open_orders.py || echo "Advertencia: Fallo en reconciliación de órdenes abiertas..."
     python -u enhance_photos_batch.py || echo "Advertencia: Fallo en procesamiento de fotos pendientes..."
     CYCLE_COUNT=0
   fi

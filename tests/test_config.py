@@ -12,6 +12,9 @@ class TestSettings(unittest.TestCase):
         self.assertFalse(cfg.azure_trust_server_cert)
         self.assertEqual(cfg.mysql_port, 3306)
         self.assertEqual(cfg.photo_batch_size, 50)
+        self.assertEqual(cfg.sync_tz_offset_hours, -5)
+        self.assertEqual(cfg.reconcile_lookback_days, 14)
+        self.assertEqual(cfg.reconcile_startup_start_date, "2026-08-01")
 
     def test_require_azure_raises_when_missing(self):
         cfg = Settings(azure_server="srv")
